@@ -109,18 +109,19 @@ class BPETokenizer:
 
     # ---------- persistence ----------
     def save(self, path):
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump({"type": "bpe", "base_chars": BASE_CHARS, "merges": self.merges}, f)
 
     @classmethod
     def load(cls, path):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return cls(json.load(f)["merges"])
 
 
 if __name__ == "__main__":
     import sys, time
-    text = open(sys.argv[1] if len(sys.argv) > 1 else "data/train.txt").read()
+    with open(sys.argv[1] if len(sys.argv) > 1 else "data/train.txt", encoding="utf-8") as f:
+        text = f.read()
     t0 = time.time()
     tok = BPETokenizer.train(text, num_merges=int(sys.argv[2]) if len(sys.argv) > 2 else 4096)
     print(f"trained in {time.time() - t0:.1f}s, vocab size {len(tok)}")

@@ -21,7 +21,7 @@ disconnect loses at most --save_every steps:
   losses.csv      train/val loss and validation perplexity
 Files are saved atomically (temp file + rename), so a cut-off write can't corrupt them.
 """
-import argparse, contextlib, math, os, time
+import argparse, contextlib, math, os, sys, time
 import torch
 import runtime
 from bpe import BPETokenizer
@@ -31,10 +31,11 @@ p = argparse.ArgumentParser()
 p.add_argument("--data_dir", default=None, help="folder with train.txt and val.txt (default: data)")
 p.add_argument("--out_dir", default=None, help="folder for checkpoints, tokenizer, logs (default: checkpoints)")
 p.add_argument("--device", default=None, help="auto (default), cuda, tpu, mps or cpu")
-p.add_argument("--amp", choices=["auto", "on", "off"], default="auto",
-               help="mixed precision: float16 on CUDA, bfloat16 on TPU; auto = on for CUDA and TPU")
+p.add_argument("--amp", choices=["auto", "bf16", "fp16", "on", "off"], default="auto",
+               help="mixed precision: auto picks bf16 on Ampere+/TPU and fp16 on older CUDA; bf16/fp16 force dtype")
 p.add_argument("--iters", type=int, default=1600)
 p.add_argument("--batch_size", type=int, default=16)
+p.add_argument("--grad_accum", type=int, default=1, help="micro-batches accumulated per optimizer step")
 p.add_argument("--block_size", type=int, default=512)
 p.add_argument("--lr", type=float, default=1e-3)
 p.add_argument("--min_lr", type=float, default=1e-4)
@@ -61,6 +62,7 @@ p.add_argument("--resume", action="store_true",
                help="continue from last.pt (or model.pt) in the output directory on the same schedule")
 p.add_argument("--rewarm", type=int, default=50, help="LR re-warmup steps when resuming without optimizer state")
 args = p.parse_args()
+args.grad_accum = max(1, args.grad_accum)
 save_every = args.save_every or args.eval_every
 
 # ---------- environment ----------
@@ -72,8 +74,24 @@ if dev.type == "cpu":
 if dev.type == "cuda":
     torch.backends.cuda.matmul.allow_tf32 = True     # faster matmuls on Ampere+ (no effect on T4)
 on_xla, on_tpu = runtime.is_xla(dev), runtime.is_tpu(dev)
-use_amp = args.amp == "on" or (args.amp == "auto" and (dev.type == "cuda" or on_tpu))
-amp_dtype = torch.bfloat16 if on_tpu else torch.float16
+if args.amp == "off":
+    use_amp, amp_dtype = False, torch.float32
+elif args.amp in ("bf16", "fp16"):
+    if dev.type in ("cpu", "mps"):
+        print(f"note: --amp {args.amp} isn't used on {dev.type}; training in float32")
+        use_amp, amp_dtype = False, torch.float32
+    else:
+        use_amp = True
+        amp_dtype = torch.bfloat16 if args.amp == "bf16" else torch.float16
+else:
+    use_amp = args.amp == "on" or (dev.type == "cuda" or on_tpu)
+    if on_tpu:
+        amp_dtype = torch.bfloat16
+    elif dev.type == "cuda":
+        bf16_ok = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+        amp_dtype = torch.bfloat16 if bf16_ok else torch.float16
+    else:
+        amp_dtype = torch.float16
 if use_amp and runtime.is_native_tpu(dev) and not runtime.autocast_works("tpu", amp_dtype):
     print("note: torch.autocast('tpu', bfloat16) isn't supported by this backend; training in float32")
     use_amp = False
@@ -90,8 +108,10 @@ print(f"device: {runtime.describe(dev)}{precision}")
 print(f"data: {DATA}\noutput: {OUT}")
 
 # ---------- tokenizer + data ----------
-train_text = open(os.path.join(DATA, "train.txt")).read()
-val_text = open(os.path.join(DATA, "val.txt")).read()
+with open(os.path.join(DATA, "train.txt"), encoding="utf-8") as f:
+    train_text = f.read()
+with open(os.path.join(DATA, "val.txt"), encoding="utf-8") as f:
+    val_text = f.read()
 if (args.reuse_tokenizer or args.resume) and os.path.exists(path("tokenizer.json")):
     tok = BPETokenizer.load(path("tokenizer.json"))
 else:
@@ -101,13 +121,20 @@ else:
     print(f"tokenizer: {args.merges} merges in {time.time() - t0:.0f}s")
 train_ids = torch.tensor(tok.encode(train_text), dtype=torch.long)
 val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
-print(f"vocab {len(tok)} | train {len(train_ids):,} tokens ({len(train_text) / len(train_ids):.2f} chars/token)"
+print(f"vocab {len(tok)} | train {len(train_ids):,} tokens ({len(train_text) / max(1, len(train_ids)):.2f} chars/token)"
       f" | val {len(val_ids):,} tokens")
 
 B, T = args.batch_size, args.block_size
+if len(train_ids) <= T + 1:
+    raise SystemExit(f"train.txt too short ({len(train_ids)} tokens) for block_size={T}. "
+                     f"Build a larger dataset or reduce --block_size.")
+if len(val_ids) <= T + 1:
+    raise SystemExit(f"val.txt too short ({len(val_ids)} tokens) for block_size={T}. "
+                     f"Build a larger dataset or reduce --block_size.")
 # fixed, evenly spaced validation windows: the same text is scored at every eval
-n_win = min(args.eval_windows, (len(val_ids) - 1) // T)
-val_starts = torch.linspace(0, len(val_ids) - T - 2, n_win).long().tolist()
+max_start = len(val_ids) - T - 1
+n_win = max(1, min(args.eval_windows, max_start))
+val_starts = torch.linspace(0, max(0, max_start - 1), n_win).long().tolist()
 
 
 def get_batch(t=T):
@@ -178,7 +205,7 @@ elif args.compile:
     model = torch.compile(raw_model)
 print(f"model: {raw_model.num_params() / 1e6:.2f}M parameters | {args.n_layer} layers, {args.n_head} heads, "
       f"d_model {args.n_embd}, SwiGLU {args.mlp_hidden}, context {T}, RoPE + RMSNorm")
-print(f"one epoch = {len(train_ids) // (B * T)} steps; validating on {n_win * T:,} tokens at context {T}")
+print(f"one epoch = {max(1, len(train_ids) // (B * args.grad_accum * T))} steps; validating on {n_win * T:,} tokens at context {T}")
 if short_until:
     print(f"context schedule: {args.short_block} tokens for steps 0-{short_until - 1}, then {T}")
 
@@ -207,8 +234,9 @@ header = "step,train_loss,val_loss,val_ppl,lr\n"
 kept = []
 if args.resume and os.path.exists(path("losses.csv")):
     keep_upto = start_it if from_last else start_it - 1
-    kept = [l for l in open(path("losses.csv")).read().splitlines()[1:] if l and int(l.split(",")[0]) <= keep_upto]
-log = open(path("losses.csv"), "w")
+    with open(path("losses.csv"), encoding="utf-8") as f:
+        kept = [l for l in f.read().splitlines()[1:] if l and int(l.split(",")[0]) <= keep_upto]
+log = open(path("losses.csv"), "w", encoding="utf-8")
 log.write(header + "".join(l + "\n" for l in kept)); log.flush()
 
 t0, it, stopped_early = time.time(), start_it, False
@@ -238,26 +266,46 @@ for it in range(start_it, args.iters + 1):
         save_last(it - 1)                        # weights after step it-1 = state before step it
     if it == short_until and short_until and it > start_it:
         print(f"step {it:5d} | switching to the full {T}-token context", flush=True)
-    x, y = get_batch(args.short_block if it < short_until else T)
-    with amp_ctx():
-        _, loss = model(x, y)
+    ctx_len = args.short_block if it < short_until else T
     opt.zero_grad(set_to_none=True)
+    for _ in range(args.grad_accum):
+        x, y = get_batch(ctx_len)
+        with amp_ctx():
+            _, loss = model(x, y)
+        scaled_loss = loss / args.grad_accum
+        if scaler is not None:                   # CUDA float16
+            scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
+        if on_xla and args.grad_accum > 1:
+            runtime.sync(dev)
     if scaler is not None:                       # CUDA float16
-        scaler.scale(loss).backward()
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
         scaler.step(opt)
         scaler.update()
-    else:                                        # TPU bfloat16 (XLA or native), MPS / CPU float32
-        loss.backward()
+    else:                                        # TPU bfloat16 (XLA or native), CUDA bf16, MPS / CPU float32
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
         if on_xla:
             xm.optimizer_step(opt)               # all-reduces gradients across cores, then steps
         else:
             opt.step()                           # CUDA-less eager devices, incl. native "tpu"
     runtime.sync(dev)                            # XLA: run this step's graph now; no-op elsewhere
+    if os.path.exists(path(".stop")):
+        try:
+            os.remove(path(".stop"))
+        except OSError:
+            pass
+        save_last(it)
+        runtime.atomic_save(checkpoint_dict(raw_model, it, best), path("final.pt"))
+        log.close()
+        print(f"paused at step {it}. best val loss {best:.3f} "
+              f"(perplexity {math.exp(best):.2f}) in {path('model.pt')}; resume checkpoint in {path('last.pt')}",
+              flush=True)
+        sys.exit(0)
 
 save_last(it - 1)                                # every step before `it` has been applied
 runtime.atomic_save(checkpoint_dict(raw_model, it, best), path("final.pt"))
+log.close()
 print(f"{'stopped early' if stopped_early else 'finished'} at step {it}. best val loss {best:.3f} "
       f"(perplexity {math.exp(best):.2f}) in {path('model.pt')}; final weights in {path('final.pt')}")

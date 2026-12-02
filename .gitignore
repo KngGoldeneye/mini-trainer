@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
+.venv/
 checkpoints/train.log
 algos/
 peps/
@@ -12,3 +13,7 @@ checkpoints/.tmp-*
 data/manifest.json
 data/train.txt
 data/val.txt
+.studio_settings.json
+datasets/
+runs/
+exports/

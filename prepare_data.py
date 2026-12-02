@@ -156,7 +156,7 @@ def fetch_git(cache, name):
     dst = os.path.join(cache, name)
     stamp = os.path.join(dst, ".mini-gpt-ref")
     want = json.dumps([ref, paths])
-    if os.path.exists(stamp) and open(stamp).read() == want:
+    if os.path.exists(stamp) and open(stamp, encoding="utf-8").read() == want:
         return dst
     shutil.rmtree(dst, ignore_errors=True)
     os.makedirs(dst)
@@ -167,7 +167,7 @@ def fetch_git(cache, name):
         git("sparse-checkout", "set", "--no-cone", *paths)
     git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", ref)
     git("checkout", "-q", "FETCH_HEAD")
-    open(stamp, "w").write(want)
+    open(stamp, "w", encoding="utf-8").write(want)
     return dst
 
 
@@ -190,7 +190,7 @@ def fetch_pypi(cache, name, version, url, sha256):
         with tarfile.open(arc) as t:
             t.extractall(dst, filter="data")      # refuses links and paths outside dst
     os.remove(arc)
-    open(os.path.join(dst, ".mini-gpt-ok"), "w").write(sha256)
+    open(os.path.join(dst, ".mini-gpt-ok"), "w", encoding="utf-8").write(sha256)
     return dst
 
 
@@ -587,7 +587,7 @@ def write_notices(cache, path):
         section(f"{name} ({ref.split('/')[-1][:12]})", licence, git[name], url)
     for name, version, licence, *_ in PYPI_SOURCES:
         section(f"{name} {version}", licence, libs[name], f"https://pypi.org/project/{name}/{version}/")
-    open(path, "w").write("\n".join(parts).rstrip() + "\n")
+    open(path, "w", encoding="utf-8").write("\n".join(parts).rstrip() + "\n")
     log(f"wrote {path}")
 
 
@@ -620,8 +620,8 @@ def build(cache, out_dir):
     n_val = max(1, int(len(docs) * VAL_FRACTION))
     val, train = docs[:n_val], docs[n_val:]
     os.makedirs(out_dir, exist_ok=True)
-    open(os.path.join(out_dir, "train.txt"), "w").write(SEP.join(train) + "\n")
-    open(os.path.join(out_dir, "val.txt"), "w").write(SEP.join(val) + "\n")
+    open(os.path.join(out_dir, "train.txt"), "w", encoding="utf-8").write(SEP.join(train) + "\n")
+    open(os.path.join(out_dir, "val.txt"), "w", encoding="utf-8").write(SEP.join(val) + "\n")
     digests = {f: hashlib.sha256(open(os.path.join(out_dir, f), "rb").read()).hexdigest()
                for f in ("train.txt", "val.txt")}
     code = sum(s for n, _, s in report if n.startswith("code"))
@@ -634,7 +634,7 @@ def build(cache, out_dir):
                 "sections": {n: {"docs": d, "chars": s} for n, d, s in report},
                 "library_code_chars": code_sizes, "library_docs_chars": docs_sizes,
                 "train_chars": sum(map(len, train)), "val_chars": sum(map(len, val)), "sha256": digests}
-    json.dump(manifest, open(os.path.join(out_dir, "manifest.json"), "w"), indent=1)
+    json.dump(manifest, open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8"), indent=1)
 
 
 if __name__ == "__main__":
